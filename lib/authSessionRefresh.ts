@@ -18,6 +18,12 @@ function isStaleRefreshTokenError(error: unknown): boolean {
   );
 }
 
+function isBannedAuthError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  const normalized = message.toLowerCase();
+  return normalized.includes('banned') || normalized.includes('user is banned');
+}
+
 async function clearStaleLocalSession(reason: string): Promise<null> {
   authDebug('auth:restore:clearStaleSession', { reason });
   try {
@@ -29,7 +35,8 @@ async function clearStaleLocalSession(reason: string): Promise<null> {
 }
 
 /**
- * Restaure la session persistée (AsyncStorage) sans appeler le réseau.
+ * Restaure la session persistée (AsyncStorage).
+ * Vérifie ensuite le compte auprès d'Auth pour couper une session déjà bannie.
  * À utiliser au cold start : un refresh forcé peut invalider le refresh token
  * (rotation concurrente avec autoRefresh / reprise au premier plan).
  */
@@ -49,6 +56,12 @@ export async function restoreAuthSession(reason: string): Promise<Session | null
     if (!stored.session) {
       authDebug('auth:restore:noSession', { reason });
       return null;
+    }
+
+    const { error: userError } = await supabase.auth.getUser();
+    if (userError && isBannedAuthError(userError)) {
+      authDebug('auth:restore:banned', { reason, userId: stored.session.user.id });
+      return clearStaleLocalSession(reason);
     }
 
     authDebug('auth:restore:ok', { reason, userId: stored.session.user.id });
@@ -82,11 +95,16 @@ export async function refreshAuthSession(reason: string): Promise<Session | null
     const { data, error } = await supabase.auth.refreshSession();
     if (error) {
       authDebugError('auth:refresh:failed', error, { reason });
-      if (isStaleRefreshTokenError(error)) {
+      if (isStaleRefreshTokenError(error) || isBannedAuthError(error)) {
         return clearStaleLocalSession(reason);
       }
       const { data: fallback } = await supabase.auth.getSession();
       return fallback.session;
+    }
+
+    const { error: userError } = await supabase.auth.getUser();
+    if (userError && isBannedAuthError(userError)) {
+      return clearStaleLocalSession(reason);
     }
 
     authDebug('auth:refresh:ok', { reason, userId: data.session?.user.id ?? null });
@@ -100,6 +118,15 @@ export async function refreshAuthSession(reason: string): Promise<Session | null
   }
 }
 
+async function clearSessionIfBanned(reason: string): Promise<void> {
+  const { data } = await supabase.auth.getSession();
+  if (!data.session) return;
+  const { error } = await supabase.auth.getUser();
+  if (error && isBannedAuthError(error)) {
+    await clearStaleLocalSession(reason);
+  }
+}
+
 /** Pattern recommandé Supabase pour React Native (pause/reprise du refresh JWT). */
 export function setupAuthSessionRefresh() {
   if (lifecycleInstalled) return;
@@ -108,6 +135,7 @@ export function setupAuthSessionRefresh() {
   const onAppStateChange = (state: AppStateStatus) => {
     if (state === 'active') {
       supabase.auth.startAutoRefresh();
+      void clearSessionIfBanned('appActive');
     } else {
       supabase.auth.stopAutoRefresh();
     }
